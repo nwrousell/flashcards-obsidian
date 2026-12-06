@@ -9,7 +9,7 @@ import {
 } from "obsidian";
 import { Parser } from "src/services/parser";
 import { ISettings } from "src/conf/settings";
-import { Card } from "src/entities/card";
+import { Card, AnkiNoteInfo } from "src/entities/card";
 import { arrayBufferToBase64 } from "src/utils";
 import { Regex } from "src/conf/regex";
 import { noticeTimeout } from "src/conf/constants";
@@ -65,13 +65,14 @@ export class CardsService {
     const sourcePath = activeFile.path;
     const fileCachedMetadata = this.app.metadataCache.getFileCache(activeFile);
     const vaultName = this.app.vault.getName();
-    let globalTags: string[] = undefined;
+    let globalTags: string[];
 
     // Parse frontmatter
     const frontmatter = fileCachedMetadata.frontmatter;
-    let deckName = "";
-    if (parseFrontMatterEntry(frontmatter, "cards-deck")) {
-      deckName = parseFrontMatterEntry(frontmatter, "cards-deck");
+    let deckName: string;
+    const cardsDeck = parseFrontMatterEntry(frontmatter, "cards-deck");
+    if (typeof cardsDeck === "string" && cardsDeck.length > 0) {
+      deckName = cardsDeck;
     } else if (this.settings.folderBasedDeck && activeFile.parent.path !== "/") {
       const folderDeck = activeFile.parent.path.split("/").join("::");
       deckName = this.settings.deck + "::" + folderDeck;
@@ -92,11 +93,8 @@ export class CardsService {
         this.file += "\n";
       }
       globalTags = this.parseGlobalTags(this.file);
+      const legacyLabels = this.parser.parseLegacyFlashcards(this.file);
       const ankiBlocks = this.parser.getAnkiIDsBlocks(this.file);
-      const ankiCards = ankiBlocks?.length
-        ? await this.anki.getCards(this.getAnkiIDs(ankiBlocks))
-        : undefined;
-
       const cards: Card[] = this.parser.generateFlashcards(
         this.file,
         deckName,
@@ -104,14 +102,50 @@ export class CardsService {
         filePath,
         globalTags
       );
-      const [cardsToCreate, cardsToUpdate, cardsNotInAnki] =
+      const lookupIds = [
+        ...new Set(
+          cards
+            .filter((card) => card.inserted && card.id > 0)
+            .map((card) => card.id)
+        ),
+      ];
+      const ankiCards = lookupIds.length
+        ? await this.anki.getCards(lookupIds)
+        : undefined;
+      const [cardsToCreate, cardsToUpdate, missingLegacy] =
         this.filterByUpdate(ankiCards, cards);
+      for (const card of missingLegacy) {
+        this.notifications.push(
+          `Error: Anki note ${card.id} for ^${card.legacyBlockId} was not found.`
+        );
+      }
       const cardIds: number[] = this.getCardsIds(ankiCards, cards);
-      const cardsToDelete: number[] = this.parser.getCardsToDelete(this.file);
+      let cardsToDelete: number[] = this.parser.getCardsToDelete(this.file);
+      if (legacyLabels.size > 0) {
+        const headerNids = new Set(legacyLabels.values());
+        const missingNids = new Set(
+          this.parser.legacyNidsMissingLabel(this.file, legacyLabels)
+        );
+        cardsToDelete = cardsToDelete.filter(
+          (id) => headerNids.has(id) && missingNids.has(id)
+        );
+        for (const nid of missingNids) {
+          if (!cardsToDelete.includes(nid)) {
+            cardsToDelete.push(nid);
+          }
+        }
+      }
 
-      const hasWork = cardsToCreate.length || cardsToUpdate.length || cardsToDelete.length;
+      const hasWork =
+        cardsToCreate.length ||
+        cardsToUpdate.length ||
+        cardsToDelete.length ||
+        this.notifications.length;
       if (!hasWork) {
         return ["Nothing to do. Everything is up to date"];
+      }
+      if (!cardsToCreate.length && !cardsToUpdate.length && !cardsToDelete.length) {
+        return this.notifications;
       }
 
       await this.anki.createDeck(deckName);
@@ -167,8 +201,6 @@ export class CardsService {
 
   private async generateMediaLinks(cards: Card[], sourcePath: string) {
     if (this.app.vault.adapter instanceof FileSystemAdapter) {
-      // @ts-ignore: Unreachable code error
-
       for (const card of cards) {
         for (const media of card.mediaNames) {
           const image = this.app.metadataCache.getFirstLinkpathDest(
@@ -208,9 +240,9 @@ export class CardsService {
               noticeTimeout
             );
           } else {
-            card.reversed ? (insertedCards += 2) : insertedCards++;
+            if (card.reversed) { insertedCards += 2; } else { insertedCards++; }
           }
-          card.reversed ? (total += 2) : total++;
+          if (card.reversed) { total += 2; } else { total++; }
         });
 
         this.updateFrontmatter(frontmatter, deckName);
@@ -301,6 +333,19 @@ export class CardsService {
     ankiBlocks: RegExpMatchArray[]
   ): Promise<number> {
     if (cards.length) {
+      const blockIds = new Set(ankiBlocks.map((block) => Number(block[1])));
+      const direct = cards.filter((id) => !blockIds.has(id));
+      if (direct.length) {
+        try {
+          await this.anki.deleteCards(direct);
+          this.notifications.push(
+            `Deleted successfully ${direct.length}/${cards.length} cards.`
+          );
+        } catch (err) {
+          console.error(err);
+        }
+      }
+
       let deletedCards = 0;
       for (const block of ankiBlocks) {
         const id = Number(block[1]);
@@ -331,16 +376,10 @@ export class CardsService {
     }
   }
 
-  private getAnkiIDs(blocks: RegExpMatchArray[]): number[] {
-    const IDs: number[] = [];
-    for (const b of blocks) {
-      IDs.push(Number(b[1]));
-    }
-
-    return IDs;
-  }
-
-  public filterByUpdate(ankiCards: any, generatedCards: Card[]) {
+  public filterByUpdate(
+    ankiCards: AnkiNoteInfo[] | undefined,
+    generatedCards: Card[]
+  ) {
     let cardsToCreate: Card[] = [];
     const cardsToUpdate: Card[] = [];
     const cardsNotInAnki: Card[] = [];
@@ -349,12 +388,16 @@ export class CardsService {
       for (const flashcard of generatedCards) {
         // Inserted means that anki blocks are available, that means that the card should
         // 	(the user can always delete it) be in Anki
-        let ankiCard = undefined;
+        let ankiCard: AnkiNoteInfo | undefined;
         if (flashcard.inserted) {
           ankiCard = ankiCards.filter(
-            (card: any) => Number(card.noteId) === flashcard.id
+            (card: AnkiNoteInfo) => Number(card.noteId) === flashcard.id
           )[0];
           if (!ankiCard) {
+            if (flashcard.legacyBlockId) {
+              cardsNotInAnki.push(flashcard);
+              continue;
+            }
             flashcard.oldId = flashcard.id;
             flashcard.inserted = false;
             cardsToCreate.push(flashcard);
@@ -382,17 +425,20 @@ export class CardsService {
     return false;
   }
 
-  public getCardsIds(ankiCards: any, generatedCards: Card[]): number[] {
+  public getCardsIds(
+    ankiCards: AnkiNoteInfo[] | undefined,
+    generatedCards: Card[]
+  ): number[] {
     let ids: number[] = [];
 
     if (ankiCards) {
       for (const flashcard of generatedCards) {
-        let ankiCard = undefined;
+        let ankiCard: AnkiNoteInfo | undefined;
         if (flashcard.inserted) {
           ankiCard = ankiCards.filter(
-            (card: any) => Number(card.noteId) === flashcard.id
+            (card: AnkiNoteInfo) => Number(card.noteId) === flashcard.id
           )[0];
-          if (ankiCard) {
+          if (ankiCard?.cards) {
             ids = ids.concat(ankiCard.cards);
           }
         }
@@ -403,10 +449,10 @@ export class CardsService {
   }
 
   public parseGlobalTags(file: string): string[] {
-    let globalTags: string[] = [];
-
     const tags = file.match(/(?:cards-)?tags: ?(.*)/im);
-    globalTags = tags ? tags[1].match(this.regex.globalTagsSplitter) : [];
+    const globalTags: string[] = tags
+      ? tags[1].match(this.regex.globalTagsSplitter)
+      : [];
 
     if (globalTags) {
       for (let i = 0; i < globalTags.length; i++) {
